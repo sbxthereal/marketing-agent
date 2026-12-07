@@ -75,19 +75,22 @@ class ForumBrowser:
             raise BrowserAttention('Return to the configured platform after completing sign-in', {'kind':'login'})
         title = self.page.title().lower()
         text = self.page.locator('body').inner_text()[:1800].lower()
-        challenge = bool(re.search(r'just a moment|prove your humanity|attention required|access denied|verify you are human', title))
+        challenge = bool(re.search(r'prove your humanity|verify you are human|complete the captcha', title))
         if len(text) < 1200 and re.search(r'prove your humanity|verify you are human|complete the captcha', text): challenge = True
         if challenge:
             raise BrowserAttention('CAPTCHA/access check: solve it in this same Windows profile, then Check and resume',
                                    {'kind':'captcha', 'profile_label':self.channel['id']})
+        if re.search(r'just a moment|attention required|access denied', title):
+            raise BrowserAttention('Check the platform access notice in the Windows browser',
+                                   {'kind':'access', 'profile_label':self.channel['id']})
 
     def goto(self, url):
         if not same_origin(url, self.channel): raise PilotError('Navigation outside the configured platform is blocked')
         self.login_mode = False
         response = self.page.goto(url, wait_until='domcontentloaded', timeout=45000)
+        self.guard()
         if response and response.status in (401, 403, 429):
             raise BrowserAttention('Platform refused access or rate-limited this profile; activity is paused', {'kind':'access'})
-        self.guard()
 
     def open_login(self):
         if not self.channel['origin']: raise PilotError('Choose the forum origin before opening its profile')

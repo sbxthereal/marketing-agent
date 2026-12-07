@@ -5,7 +5,7 @@ import re
 import urllib.request
 from urllib.parse import urlparse
 
-from .core import PilotError, require_live_permission
+from .core import PilotError, require_live_permission, require_reddit_read
 
 
 def validate_profiles(config):
@@ -86,15 +86,18 @@ def open_profile(port, profile_id):
 
 class ProfilePool:
     """Sequential profiles with fixed community ownership, no rotation or failover."""
-    def __init__(self, root, config, catalog, workflow):
-        require_live_permission(config, catalog)
+    def __init__(self, root, config, catalog, workflow, *, read_destination=None):
+        if read_destination is None:
+            require_live_permission(config, catalog)
+        else:
+            require_reddit_read(config, read_destination)
         validate_profiles(config)
         self.root, self.config, self.catalog, self.workflow = root, config, catalog, workflow
         self.backend = config['browser_backend']
         self.readers = {}
         self.assignments = {s.lower():p for p in config[self.backend]['profiles'] for s in p['subreddits']}
 
-    def _reader(self, profile):
+    def _reader(self, profile, *, read_destination=None):
         if profile['id'] not in self.readers:
             from .browser import BrowserReader
             child = copy.deepcopy(self.config)
@@ -104,14 +107,15 @@ class ProfilePool:
             child['publishing']['reddit_username'] = profile['reddit_username']
             prefix = ':ix:' if self.backend == 'ixbrowser' else ':alias:'
             child['search_state_suffix'] = prefix + str(profile['id'])
-            self.readers[profile['id']] = BrowserReader(self.root, child, self.catalog, self.workflow)
+            options = {'read_destination': read_destination} if read_destination else {}
+            self.readers[profile['id']] = BrowserReader(self.root, child, self.catalog, self.workflow, **options)
         return self.readers[profile['id']]
 
-    def _for_post(self, post):
+    def _for_post(self, post, *, read_only=False):
         profile = self.assignments.get(post['subreddit'].lower())
         if not profile:
             raise PilotError('No managed browser profile is assigned to this community')
-        return self._reader(profile)
+        return self._reader(profile, read_destination=post['subreddit'] if read_only else None)
 
     def collect(self):
         output = []
@@ -137,7 +141,7 @@ class ProfilePool:
         profile = next((p for p in self.config[self.backend]['profiles'] if p['id'] == attention.get('profile_id')), None)
         if not profile or profile['reddit_username'] != attention.get('expected_account'):
             raise PilotError('Original browser profile/account is no longer configured')
-        return self._reader(profile).verify_attention(attention)
+        return self._reader(profile, read_destination=attention.get('community') if attention.get('activity') == 'console_read' else None).verify_attention(attention)
 
     def close(self):
         error = None

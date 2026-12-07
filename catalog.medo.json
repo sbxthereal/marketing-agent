@@ -4,15 +4,25 @@
     "name": "MeDo app builder",
     "url": "https://medo.dev/",
     "verified": true,
-    "verification": "Official capability documentation read 2026-11-09; this verifies documented capabilities, not a specific generated app.",
+    "verification": "Core capabilities verified in official documentation on 2026-11-09. Custom domain setup and plan requirements checked on 2026-12-02. Stripe, Google Sheets and booking workflows checked in MeDo Docs on 2026-12-03.",
     "source": "https://medo.dev/skill.md",
+    "claim_sources": {
+      "custom_domain": "https://docs.medo.dev/09-publish-app/02-custom-domains.html",
+      "stripe_payments": "https://docs.medo.dev/payments/01-stripe.html",
+      "google_sheets": "https://docs.medo.dev/11-integrations/catalog/google-sheets.html",
+      "booking": "https://docs.medo.dev/what-you-can-build.html"
+    },
     "keywords": ["app", "website", "database", "client portal", "no code", "nocode", "prototype"],
     "claims": {
       "generation": "Can generate a web or mobile product from a plain-language request.",
       "backend": "Generated apps can include user accounts, permissions, backend logic and a connected database when requested.",
-      "iteration": "Apps can be refined through conversation and published to a shareable MeDo URL."
+      "iteration": "Apps can be refined through conversation and published to a shareable MeDo URL.",
+      "stripe_payments": "An app can accept one-time card payments using its owner's Stripe account. Test checkout before enabling live payments.",
+      "google_sheets": "An app can read Google Sheets ranges and append rows using a connected Google account. Reads are on demand. Restrict access when exposing private data or allowing edits.",
+      "booking": "MeDo documents booking pages and forms as app examples. Describe the fields and booking flow you need, then test the generated app.",
+      "custom_domain": "On a Pro or Max plan, publish the app, then choose Configure Custom Domain in the publish panel to connect a domain you own. The setup shows the DNS records to add and MeDo issues HTTPS after verification."
     },
-    "limitations": ["Generation requires sign-in.", "Do not promise prices, credits, third-party integrations, local model hosting or native app-store packaging.", "Generated apps need functional and security testing; do not guarantee production readiness or multi-tenant isolation.", "This is an app builder, not a verified replacement for Zapier/n8n workflow execution and monitoring."]
+    "limitations": ["Generation requires sign-in.", "When suggesting connecting an owned domain, explicitly say it requires Pro or Max; never assume the user has a paid plan.", "Do not promise prices, credits, unlisted integrations, automatic spreadsheet synchronization, local model hosting or native app-store packaging.", "Generated apps need functional and security testing; do not guarantee production readiness or multi-tenant isolation.", "This is an app builder, not a verified replacement for Zapier/n8n workflow execution and monitoring."]
   },
   {
     "id": "portfolio-starting-point",

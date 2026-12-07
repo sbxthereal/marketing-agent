@@ -39,15 +39,17 @@ class Worker:
         self.channels = Channels(root, config, catalog, store, self.flow)
         self.next_scan = 0
         self.idle_scans = 0
+        from .central import Central
+        self.central = Central.load(self)
 
-    def ensure_browser(self):
+    def ensure_browser(self, *, read_destination=None):
         if not self.browser:
             if self.config.get('browser_backend') in ('ixbrowser', 'aliasmode'):
                 from .ixbrowser import ProfilePool
-                self.browser = ProfilePool(self.root,self.config,self.catalog,self.flow)
+                self.browser = ProfilePool(self.root,self.config,self.catalog,self.flow, read_destination=read_destination)
             else:
                 from .browser import BrowserReader
-                self.browser = BrowserReader(self.root,self.config,self.catalog,self.flow)
+                self.browser = BrowserReader(self.root,self.config,self.catalog,self.flow, read_destination=read_destination)
 
     def publish_ready(self):
         if self.config['source'] != 'browser' or not self.config.get('publishing',{}).get('enabled'):
@@ -73,6 +75,10 @@ class Worker:
     def cycle(self):
         self.reddit_controls()
         self.channels.tick()
+        attention = self.attention.current()
+        if attention and attention['state'] == 'checking':
+            self.check_attention(attention)
+            return
         profiles=self.config.get(self.config.get('browser_backend',''),{}).get('profiles',[])
         accounts=all(p.get('reddit_username') for p in profiles) if profiles else self.config.get('publishing',{}).get('reddit_username')
         if self.config.get('channels') and (not accounts or not self.config.get('publishing',{}).get('enabled')):
@@ -80,10 +86,7 @@ class Worker:
             return
         self.automation.schedule()
         self.draft_campaigns()
-        attention = self.attention.current()
         if attention:
-            if attention['state'] == 'checking':
-                self.check_attention(attention)
             return
         from .browser import BrowserAttention
         try:
@@ -156,8 +159,14 @@ class Worker:
     def check_attention(self, attention):
         # Playwright is thread-affine. HTTP handlers only enqueue this check.
         try:
-            require_live_permission(self.config, load_catalog(self.root, self.config))
-            self.ensure_browser()
+            if attention.get('activity') == 'console_read':
+                from .core import require_reddit_read
+                community = attention['community']
+                require_reddit_read(self.config, community)
+                self.ensure_browser(read_destination=community)
+            else:
+                require_live_permission(self.config, load_catalog(self.root, self.config))
+                self.ensure_browser()
             self.browser.verify_attention(attention)
             if self.attention.finish(attention['id'], attention['check_id']):
                 self.next_scan = 0
@@ -253,6 +262,8 @@ class Worker:
         try:
             while not self.stop.is_set():
                 try:
+                    if self.central:
+                        self.central.tick()
                     self.cycle()
                     failures = 0
                 except PilotError as e:
@@ -281,6 +292,8 @@ class Worker:
                     self.store.set_setting('paused.reddit' if self.config.get('channels') else 'paused','1')
                     self.store.set_setting('message','Repeated browser failure; inspect before resuming.')
                 delay = min(900,30*2**failures) if failures else self.config['poll_seconds']
+                if self.central:
+                    delay = min(delay, 20)
                 self.wake.wait(delay)
                 self.wake.clear()
         finally:

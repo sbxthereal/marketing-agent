@@ -104,6 +104,8 @@ def load_config(root, filename='config.json'):
                 not isinstance(entry.get('notes',''),str) or len(entry.get('notes',''))>3000 or
                 type(entry.get('reviewed_at',0)) not in (int,float)):
             raise PilotError('Invalid standalone-post community policy')
+    from .console_discovery import radar_destinations
+    radar_destinations(config)
     from .ixbrowser import validate_profiles
     validate_profiles(config)
     from .automation import validate_config
@@ -132,6 +134,23 @@ def load_catalog(root, config):
         if config['source'] == 'browser' and (item.get('demo') or item.get('verified') is not True or u.hostname.endswith('.invalid')):
             raise PilotError('Live operation requires real, verified templates; demo catalog is blocked')
     return catalog
+
+
+def require_reddit_read(config, community):
+    """Check the selected community and grant for a bounded, model-free read."""
+    if config.get('source') != 'browser':
+        raise PilotError('Reddit discovery requires the live browser source')
+    if community.casefold() not in {name.casefold() for name in config['subreddits']}:
+        raise PilotError('Choose a subreddit configured on this Windows worker')
+    permissions = config.get('permissions', {})
+    grants = permissions.get('console_read_grants', {})
+    reference = grants.get(community.casefold()) if isinstance(grants, dict) else None
+    if isinstance(reference, str) and reference.strip():
+        return
+    if permissions.get('browser_collection') is True and str(permissions.get('reference') or '').strip():
+        return
+    raise PilotError('Record the existing commercial browser discovery approval for r/' + community +
+                     ' in permissions.console_read_grants on Windows')
 
 
 def require_live_permission(config, catalog):
@@ -267,6 +286,9 @@ class Store:
               item_id TEXT PRIMARY KEY, source_hash TEXT NOT NULL, result_hash TEXT NOT NULL,
               policy_hash TEXT NOT NULL, checked_at REAL NOT NULL);
             ''')
+            c.execute('BEGIN IMMEDIATE')
+            if 'error' not in {r['name'] for r in c.execute('PRAGMA table_info(calls)')}:
+                c.execute('ALTER TABLE calls ADD COLUMN error TEXT')
             if 'priority' not in {r['name'] for r in c.execute('PRAGMA table_info(items)')}:
                 c.execute('ALTER TABLE items ADD COLUMN priority INTEGER NOT NULL DEFAULT 0')
         os.chmod(self.path, 0o600)
@@ -344,17 +366,17 @@ class Store:
                 return None
             return c.execute("INSERT INTO calls(day,item_id,model,reserved,status,created) VALUES (?,?,?,?,'pending',?)", (utc_day(), item_id, model, tokens, time.time())).lastrowid
 
-    def finish_call(self, call_id, usage, latency_ms, ok):
+    def finish_call(self, call_id, usage, latency_ms, ok, error=None):
         input_n = usage.get('prompt_tokens')
         output_n = usage.get('completion_tokens')
         known = type(input_n) is int and type(output_n) is int and min(input_n, output_n) >= 0
         with self.db() as c:
             if known:
-                c.execute('UPDATE calls SET reserved=?,input_tokens=?,output_tokens=?,status=?,latency_ms=? WHERE id=?',
-                          (input_n + output_n, input_n, output_n, 'ok' if ok else 'failed', latency_ms, call_id))
+                c.execute('UPDATE calls SET reserved=?,input_tokens=?,output_tokens=?,status=?,latency_ms=?,error=? WHERE id=?',
+                          (input_n + output_n, input_n, output_n, 'ok' if ok else 'failed', latency_ms, error, call_id))
             else:
                 # Failed/time-out calls may have consumed tokens: retain the reservation.
-                c.execute('UPDATE calls SET status=?,latency_ms=? WHERE id=?', ('usage_unknown' if ok else 'failed', latency_ms, call_id))
+                c.execute('UPDATE calls SET status=?,latency_ms=?,error=? WHERE id=?', ('usage_unknown' if ok else 'failed', latency_ms, error, call_id))
 
     def review(self, item_id, action, publication_url='', allowed=None):
         with self.db() as c:

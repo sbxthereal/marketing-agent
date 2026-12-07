@@ -91,7 +91,7 @@ def discover_comments(reader, posts):
 
 def publish_comment(reader, job, flow, forum=False):
     post=job['post']; target=post['reply_to']; config=reader.config
-    with flow.store.db() as c: require_open(c,post,config)
+    with flow.store.db() as c: require_open(c,post,config,item_id=job['item_id'])
     current=reader.read_thread(post)
     if current['id']!=post.get('thread_id') or current.get('closed'):
         raise PilotError('Conversation thread changed or is closed')
@@ -118,8 +118,11 @@ def publish_comment(reader, job, flow, forum=False):
                     and ' '.join(comment['body'].split())==' '.join(job['draft'].split())):
                 return comment['url']
         return ''
-    existing=next((c['url'] for c in current['comments'] if c['parent_id']==target['id'] and c['author'].casefold()==identity.casefold() and ' '.join(c['body'].split())==' '.join(job['draft'].split())),None)
+    previous_answers=[c for c in current['comments'] if c['parent_id']==target['id'] and c['author'].casefold()==identity.casefold()]
+    existing=next((c['url'] for c in previous_answers if ' '.join(c['body'].split())==' '.join(job['draft'].split())),None)
     if existing: return existing
+    if previous_answers:
+        raise PilotError('The bound account already answered this incoming comment')
     ident=target['id']
     if not re.fullmatch(r'[a-zA-Z0-9_-]{1,100}',ident): raise PilotError('Invalid comment target ID')
     if forum:

@@ -75,6 +75,13 @@ class BrowserFlowTests(unittest.TestCase):
         self.flow.request_publish(self.post['id'],draft_hash(self.draft),self.config)
         return self.flow.claim_publication(self.config)
 
+    def test_chromium_network_error_reaches_dashboard_without_request_details(self):
+        source = 'https://www.reddit.com/r/pilottest/new/'
+        self.page.route(source, lambda route: route.abort('timedout'))
+        with self.assertRaisesRegex(PilotError, 'ERR_TIMED_OUT') as error:
+            self.reader.collect()
+        self.assertNotIn(source, str(error.exception))
+
     def test_feed_extraction_dedup_and_full_thread(self):
         first=self.reader.collect();second=self.reader.collect()
         self.assertEqual(len(first),1);self.assertEqual(second,[])
@@ -121,7 +128,8 @@ class BrowserFlowTests(unittest.TestCase):
     def test_captcha_title_detected_with_empty_body_but_post_mention_is_not_captcha(self):
         self.page.goto(self.post['url'])
         self.page.set_content('<title>Reddit - Prove your humanity</title><body></body>')
-        with self.assertRaises(BrowserAttention) as error:self.reader._guard()
+        from types import SimpleNamespace
+        with self.assertRaises(BrowserAttention) as error:self.reader._guard(SimpleNamespace(status=403))
         self.assertEqual(error.exception.details['kind'],'captcha')
         self.page.set_content('<title>Normal discussion</title><shreddit-post><h1>My app says prove your humanity</h1></shreddit-post>')
         self.reader._guard()

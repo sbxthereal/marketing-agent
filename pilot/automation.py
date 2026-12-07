@@ -73,7 +73,7 @@ def record_quality(store, post, result, config):
         result = dict(result, draft='\n'.join(line for line in result['draft'].split('\n') if not line.startswith('https://')))
     with store.db() as c:
         c.execute('INSERT OR REPLACE INTO quality_receipts VALUES (?,?,?,?,?)',
-                  (post['id'], fingerprint(post), fingerprint(result), policy_hash(config, post['subreddit']), time.time()))
+                  (getattr(store, 'quality_key', post['id']), fingerprint(post), fingerprint(result), policy_hash(config, post['subreddit']), time.time()))
     return result
 
 

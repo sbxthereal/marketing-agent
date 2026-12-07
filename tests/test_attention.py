@@ -90,6 +90,23 @@ class AttentionTests(unittest.TestCase):
         with self.assertRaises(PilotError): self.attention.resume()
         self.assertEqual(self.store.setting('paused'), '1')
 
+    def test_logged_out_console_task_can_verify_same_profile_while_background_paused(self):
+        self.config['channels'] = [{'id':'dev'}]
+        self.config['permissions'] = {'console_read_grants':{'nocode':'test read only'}}
+        self.config['publishing'].update(enabled=False, reddit_username='')
+        worker = Worker(ROOT, self.config, self.catalog, self.store)
+        worker.browser = Mock()
+        worker.channels = Mock()
+        worker.attention.pause()
+        event = worker.attention.record(dict(DETAILS, activity='console_read',community='nocode'), 'Challenge')
+        worker.attention.request_check(event['id'])
+        worker.cycle()
+        worker.browser.verify_attention.assert_called_once()
+        self.assertIsNone(worker.attention.current())
+        self.assertEqual(self.store.setting('paused.reddit'), '1')
+        worker.browser.collect.assert_not_called()
+        worker.browser.publish.assert_not_called()
+
     def test_permission_gate_is_rechecked(self):
         self.config['permissions']['ai_processing'] = False
         worker = Worker(ROOT, self.config, self.catalog, self.store)

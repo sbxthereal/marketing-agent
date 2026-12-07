@@ -128,11 +128,11 @@ def watch(store, flow, browser, config):
                 c.execute('INSERT OR REPLACE INTO conversation_checks VALUES (?,?,?,?,?)',(row['item_id'],now,state,new,error))
 
 
-def require_open(c, post, config):
+def require_open(c, post, config, *, item_id=None):
     if not verify_receipt(c,post,config): return
     key=post.get('platform','reddit')+':'+thread_url(post['url'],post.get('platform_type','reddit'))
     if c.execute('SELECT 1 FROM conversation_stops WHERE thread=?',(key,)).fetchone():
         raise PilotError('This conversation is closed after an opt-out')
-    rows=c.execute("SELECT i.payload FROM outbox o JOIN items i ON i.id=o.item_id WHERE o.state IN ('published','uncertain','checking','submitting') AND o.item_id!=? AND json_extract(i.payload,'$.conversation_parent') IS NOT NULL",(post['id'],)).fetchall()
+    rows=c.execute("SELECT i.payload FROM outbox o JOIN items i ON i.id=o.item_id WHERE o.state IN ('published','uncertain','checking','submitting') AND o.item_id!=? AND json_extract(i.payload,'$.conversation_parent') IS NOT NULL",(item_id or post['id'],)).fetchall()
     turns=sum(1 for row in rows if (p:=json.loads(row['payload'])).get('platform','reddit')==post.get('platform','reddit') and thread_url(p['url'],p.get('platform_type','reddit'))==thread_url(post['url'],post.get('platform_type','reddit')))
     if turns>=config.get('max_conversation_replies',4): raise PilotError('Conversation reply limit reached')

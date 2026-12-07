@@ -1,0 +1,6 @@
+{
+  "enabled": false,
+  "url": "https://YOUR_PROJECT.supabase.co/functions/v1/worker-api",
+  "anon_key": "PUBLIC_SUPABASE_ANON_KEY",
+  "accounts": {}
+}

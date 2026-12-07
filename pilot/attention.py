@@ -39,6 +39,9 @@ class Attention:
             previous = self._read(c)
             value = dict(details, id=uuid.uuid4().hex, state='blocked',
                          detected_at=time.time(), last_checked_at=None, message=message)
+            if details.get('activity') == 'console_read':
+                prior = c.execute('SELECT value FROM settings WHERE key=?',(self.pause_key,)).fetchone()
+                value['restore_pause'] = '1' if prior and prior[0] == '1' else '0'
             if previous:
                 # Preserve the first blocked session until it is explicitly resolved.
                 value = dict(previous, state='blocked', message=message)
@@ -96,7 +99,7 @@ class Attention:
                 self._write(c, value)
                 return False
             self._write(c, None)
-            self._pause(c,'0')
+            self._pause(c,value.get('restore_pause','0'))
             c.execute("INSERT OR REPLACE INTO settings VALUES ('gateway_failures','0')")
             c.execute("INSERT OR REPLACE INTO settings VALUES ('message','Browser access verified; discovery can continue. Blocked publication attempts still require review.')")
             return True

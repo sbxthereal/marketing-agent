@@ -133,12 +133,14 @@ class Workflow:
                 'max_per_subreddit_day':pub.get('max_per_subreddit_day',2),'subreddit_interval_seconds':pub.get('subreddit_interval_seconds',21600),
                 'next_global_at':next_at if next_at>now else None}
 
-    def request_publish(self, item_id, expected_hash, config, *, automatic=False):
+    def request_publish(self, item_id, expected_hash, config, *, automatic=False, console=False):
         require_publishing(config)
+        if console and not automatic:
+            raise PilotError('Console sends require the automatic quality checks')
         with self.store.db() as c:
             c.execute('BEGIN IMMEDIATE')
             row = c.execute('SELECT * FROM items WHERE id=?', (item_id,)).fetchone()
-            if not row or row['status'] != ('review' if automatic else 'approved') or not row['result']:
+            if not row or row['status'] != ('console_draft' if console else 'review' if automatic else 'approved') or not row['result']:
                 raise PilotError('Only approved drafts can be queued for publication')
             result = json.loads(row['result'])
             draft = result['draft']
@@ -159,6 +161,12 @@ class Workflow:
                 raise PilotError('Approval expired; review a fresh draft')
             if c.execute('SELECT 1 FROM outbox WHERE item_id=?', (item_id,)).fetchone():
                 raise PilotError('A publication attempt already exists; reconcile it before any resend')
+            if c.execute("""SELECT 1 FROM outbox o JOIN items i ON i.id=o.item_id
+                WHERE json_extract(i.payload,'$.id')=? AND o.item_id!=?
+                AND o.state NOT IN ('expired','blocked','cancelled')
+                AND COALESCE(json_extract(i.payload,'$.platform'),'reddit')=? LIMIT 1""",
+                (post['id'],item_id,post.get('platform','reddit'))).fetchone():
+                raise PilotError('A publication for this source already exists')
             for previous in c.execute("SELECT draft FROM outbox WHERE requested>? AND state NOT IN ('cancelled','expired','blocked')",(time.time()-7*86400,)):
                 if similar_reply(draft,previous['draft']):raise PilotError('Reply is too similar to another queued or recent reply; write a more specific response')
             for previous in self._attempts(c,time.time()):
@@ -169,7 +177,7 @@ class Workflow:
             publisher=publisher_for(config,post['subreddit'])
             if not publisher:
                 raise PilotError('Select the expected Reddit account for this community before queuing')
-            c.execute('INSERT INTO outbox(item_id,draft_hash,draft,state,requested,updated,subreddit,author_hash,reddit_username,approval_source) VALUES(?,?,?,?,?,?,?,?,?,?)', (item_id, expected_hash, draft, 'ready', now, now,post['subreddit'].lower(),self.author_key(post),publisher.lower(),'automatic' if automatic else 'manual'))
+            c.execute('INSERT INTO outbox(item_id,draft_hash,draft,state,requested,updated,subreddit,author_hash,reddit_username,approval_source) VALUES(?,?,?,?,?,?,?,?,?,?)', (item_id, expected_hash, draft, 'ready', now, now,post['subreddit'].lower(),self.author_key(post),publisher.lower(),'console' if console else 'automatic' if automatic else 'manual'))
             if automatic:
                 c.execute("UPDATE items SET status='approved',error=NULL WHERE id=?", (item_id,))
 
@@ -199,13 +207,13 @@ class Workflow:
                 raise PilotError('Publishing account changed; restore the account recorded for this attempt')
             c.execute("UPDATE outbox SET state='ready',error=NULL,updated=? WHERE item_id=?",(time.time(),item_id))
 
-    def claim_publication(self, config):
+    def claim_publication(self, config, *, console_item=None):
         require_publishing(config)
         now = time.time()
         pub = config['publishing']
         with self.store.db() as c:
             c.execute('BEGIN IMMEDIATE')
-            rows = c.execute("SELECT o.*,i.payload,i.status AS item_status,i.result FROM outbox o JOIN items i ON i.id=o.item_id WHERE o.state='ready' ORDER BY requested").fetchall()
+            rows = c.execute("SELECT o.*,i.payload,i.status AS item_status,i.result FROM outbox o JOIN items i ON i.id=o.item_id WHERE o.state='ready' AND ((? IS NULL AND o.approval_source!='console') OR (o.approval_source='console' AND o.item_id=?)) ORDER BY requested",(console_item,console_item)).fetchall()
             for row in rows:
                 post=json.loads(row['payload'])
                 if post.get('platform','reddit') != config.get('platform','reddit'):
@@ -221,7 +229,7 @@ class Workflow:
                     c.execute("UPDATE outbox SET state='cancelled',error='Approval expired or draft changed',updated=? WHERE item_id=?", (now,row['item_id']))
                     continue
                 post=json.loads(row['payload'])
-                if row['approval_source'] == 'automatic':
+                if row['approval_source'] in ('automatic','console'):
                     from .automation import require_checked
                     try: require_checked(c, row['item_id'], post, json.loads(row['result']), config)
                     except PilotError as error:
@@ -249,15 +257,15 @@ class Workflow:
             row = c.execute('SELECT o.state,i.status,i.result,i.payload,o.draft_hash,o.approval_source FROM outbox o JOIN items i ON i.id=o.item_id WHERE item_id=?', (item_id,)).fetchone()
             if self.store.setting('paused') == '1' or not row or row['state'] != 'checking' or row['status'] != 'approved' or not row['result'] or draft_hash(publication_text(json.loads(row['result']))) != row['draft_hash']:
                 raise PilotError('Publication cancelled before submission')
-            if row['approval_source'] == 'automatic' and not config:
+            if row['approval_source'] in ('automatic','console') and not config:
                 raise PilotError('Automatic submission requires the current configuration')
             if config:
                 post=json.loads(row['payload'])
                 from .channels import require_channel_ready
                 require_channel_ready(self.store, config, post)
                 from .conversations import require_open
-                require_open(c,post,config)
-                if row['approval_source'] == 'automatic':
+                require_open(c,post,config,item_id=item_id)
+                if row['approval_source'] in ('automatic','console'):
                     from .automation import require_checked
                     require_checked(c, item_id, post, json.loads(row['result']), config)
                 if is_campaign(post): require_post_policy(post,config)

@@ -3,7 +3,7 @@ import time
 from urllib.parse import urljoin, urlparse, urlunparse
 import re
 
-from .core import PilotError, reddit_url, require_live_permission, validate_post
+from .core import PilotError, reddit_url, require_live_permission, require_reddit_read, validate_post
 from . import dom
 from .workflow import comment_permalink
 from .discovery import timestamp, search_target
@@ -59,8 +59,11 @@ def public_page_url(value):
 
 
 class BrowserReader:
-    def __init__(self, root, config, catalog, workflow=None, *, login_only=False):
-        if not login_only: require_live_permission(config, catalog)
+    def __init__(self, root, config, catalog, workflow=None, *, login_only=False, read_destination=None):
+        if read_destination is not None:
+            require_reddit_read(config, read_destination)
+        elif not login_only:
+            require_live_permission(config, catalog)
         self.root, self.config, self.workflow = root, config, workflow
         self.pw = self.context = None
         self._start()
@@ -88,8 +91,10 @@ class BrowserReader:
                     raise PilotError('Use a dedicated managed profile containing only Reddit tabs; close unrelated tabs before resuming')
                 self.page = self.context.new_page()
             else:
+                from .reddit_egress import chrome_proxy_options
                 self.context = self.pw.chromium.launch_persistent_context(
                     str(self.profile), **chrome_options(self.config.get('browser_headless',False)),
+                    **chrome_proxy_options(self.root),
                     args=['--remote-debugging-port=0','--remote-debugging-address=127.0.0.1'],
                     accept_downloads=False, viewport={'width':1280,'height':900})
                 self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
@@ -110,15 +115,15 @@ class BrowserReader:
         return route.continue_()
 
     def _guard(self, response=None):
-        if response and response.status in (401,403,429):
-            self._attention('access', 'Reddit access/rate limit needs attention; no bypass attempted')
         body = self.page.locator('body').inner_text(timeout=12000)
         title = self.page.title().lower()
         has_posts = self.page.locator('shreddit-post,.thing.link,a[id^="search-post-title-"]').count() > 0
         if ('prove your humanity' in title or 'verify you are human' in title or
                 (not has_posts and any(s in body.lower() for s in ('prove your humanity', 'complete the captcha', 'verify you are human', 'verify you’re human')))):
             self._attention('captcha', 'Reddit human verification required. Solve it in this server browser, then check access.')
-        if any(s in body.lower() for s in ("you've been blocked",'verify you are human','verify you’re human','unusual traffic','complete the captcha','blocked by network security',"you're doing that too much",'you’re doing that too much','looks like you’ve been doing that a lot')):
+        if response and response.status in (401, 403, 429):
+            self._attention('access', f'Reddit returned HTTP {response.status}. Check this same Windows browser session.')
+        if not has_posts and any(s in body.lower() for s in ("you've been blocked",'verify you are human','verify you’re human','unusual traffic','complete the captcha','blocked by network security',"you're doing that too much",'you’re doing that too much','looks like you’ve been doing that a lot')):
             self._attention('access', 'Reddit challenge or block detected')
         if '/login' in self.page.url:
             self._attention('login', 'Sign in through the dedicated browser before resuming')
@@ -161,13 +166,23 @@ class BrowserReader:
         if not composer and not self.page.locator('shreddit-post,.thing.link,a[id^="search-post-title-"]').count():
             raise PilotError('No readable Reddit posts yet. Complete verification and return to the recorded source page.')
         expected = attention.get('expected_account')
-        if expected and self._account().lower() != expected.lower():
+        if expected and attention.get('activity') != 'console_read' and self._account().lower() != expected.lower():
             raise PilotError('The browser is signed into a different Reddit account')
         self.handoff_pending = False
 
     def _goto(self, url):
         self.target_url = url
-        response = self.page.goto(url, wait_until='domcontentloaded', timeout=30000)
+        try:
+            response = self.page.goto(url, wait_until='domcontentloaded', timeout=30000)
+        except Exception as error:
+            # Chromium's exception text includes the URL and possibly its proxy.
+            # Send only the network code to the dashboard.
+            network = re.search(r'\bnet::(ERR_[A-Z0-9_]{1,70})\b', str(error))
+            if network:
+                raise PilotError(f'Windows Chrome could not reach Reddit ({network[1]}). Check the dedicated browser outbound route.') from None
+            if type(error).__name__ == 'TimeoutError':
+                raise PilotError('Windows Chrome timed out loading Reddit. Check the dedicated browser outbound route.') from None
+            raise PilotError('Windows Chrome could not open the Reddit page. Check this browser session on the server.') from None
         return self._guard(response)
 
     def _records(self, search=False):
@@ -209,6 +224,8 @@ class BrowserReader:
             for index in range(max_pages):
                 records = self._records(bool(query))
                 if not records and index == 0:
+                    # A challenge can render after the initial document event.
+                    body = self._guard()
                     if any(s in body.lower() for s in ('no posts yet','there are no posts','no results','couldn’t find any results',"couldn't find any results")):
                         break
                     if not self.config.get('browser_fallback', True) or not self.workflow:

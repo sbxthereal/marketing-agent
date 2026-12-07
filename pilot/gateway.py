@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 import time
 import urllib.error
@@ -77,6 +78,51 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class ModelOutputError(PilotError):
+    """A provider response with unusable output can still have billable usage."""
+    def __init__(self, code, message, usage, latency_ms):
+        super().__init__(message)
+        self.code = code
+        self.usage = usage
+        self.latency_ms = latency_ms
+
+
+def completion_text(result, latency_ms):
+    usage = result.get('usage') if isinstance(result, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+
+    def fail(code, message):
+        raise ModelOutputError(code, message, usage, latency_ms)
+
+    choices = result.get('choices') if isinstance(result, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        fail('envelope', 'OneAPI response is missing a completion choice')
+    choice = choices[0]
+    message = choice.get('message')
+    if not isinstance(message, dict):
+        fail('envelope', 'OneAPI completion choice has no message')
+    reason = choice.get('finish_reason')
+    content = message.get('content')
+    refused_part = isinstance(content, list) and any(
+        isinstance(part, dict) and part.get('type') == 'refusal' for part in content)
+    if reason == 'content_filter' or message.get('refusal') or refused_part:
+        fail('refusal', 'OneAPI declined the requested completion')
+    if reason == 'length':
+        fail('length', 'OneAPI reached the output token limit (finish_reason=length)')
+    if reason not in (None, 'stop') or message.get('tool_calls') or message.get('function_call'):
+        fail('non_text', 'OneAPI returned a non-text completion')
+    if isinstance(content, list) and all(isinstance(part, dict) and part.get('type') == 'text'
+                                        and isinstance(part.get('text'), str) for part in content):
+        content = ''.join(part['text'] for part in content)
+    if (content is None or isinstance(content, str) and not content.strip()) and message.get('reasoning_content'):
+        fail('reasoning_only', 'OneAPI returned reasoning without answer text')
+    if not isinstance(content, str):
+        fail('non_text', 'OneAPI message content is not text')
+    if not content.strip():
+        fail('empty', 'OneAPI returned empty message text')
+    return content, usage, latency_ms
+
+
 class Gateway:
     def __init__(self, env_file):
         env = read_env(env_file)
@@ -103,25 +149,20 @@ class Gateway:
                 data = r.read(512001)
             if len(data) > 512000:
                 raise PilotError('Gateway response exceeded size limit')
-            result = json.loads(data)
-            choice = result['choices'][0]
-            content = choice['message']['content']
-            if choice.get('finish_reason') == 'length' or not isinstance(content, str):
-                raise PilotError('Model output was truncated or not text')
-            usage = result.get('usage', {})
-            if not isinstance(usage, dict):
-                usage = {}
-            return content, usage, round((time.monotonic() - start) * 1000)
+            try:
+                result = json.loads(data)
+            except (UnicodeError, ValueError):
+                raise PilotError('Gateway returned invalid response JSON') from None
+            return completion_text(result, round((time.monotonic() - start) * 1000))
         except urllib.error.HTTPError as e:
             raise PilotError('Gateway HTTP ' + str(e.code)) from None
         except PilotError:
             raise
         except Exception:
-            raise PilotError('Gateway unavailable, timed out, or returned an invalid response') from None
+            raise PilotError('Gateway unavailable or request timed out') from None
 
 
 def messages_for(post, catalog):
-    from .channels import platform_prompt
     # A community commenter can write "OP follow-up:" inside their text.
     # Do not rely on the model to resolve that impersonation. Only author-
     # matched follow-ups enter its requirements context. The full discussion
@@ -130,6 +171,7 @@ def messages_for(post, catalog):
                      'op_followups': [c['body'] for c in discussion(post) if c['role'] == 'op']},
             'catalog': [dict({k:t[k] for k in ('id','name','claims','limitations')},
                              allowed_claim_ids=list(t['claims'])) for t in catalog]}
+    if post.get('operator_brief'): data['operator_brief'] = post['operator_brief']
     if post.get('reply_to'): data['post']['thread_context']=post.get('thread_body','')
     if post.get('conversation_parent'): data['post']['previous_team_reply']=post['previous_reply']
     return [{'role': 'system', 'content': response_system(post)},
@@ -148,6 +190,43 @@ def parse_recommendation(text):
     return result
 
 
+def checked_completion(gateway, budget, item_id, model, messages, cap, config, validate, *, retry_compact=False):
+    """Reserve every attempt and record the reported usage even when validation fails."""
+    for attempt in range(2 if retry_compact else 1):
+        if attempt:
+            messages = [dict(message) for message in messages]
+            messages[0]['content'] += ('\nUse only the required JSON fields. Keep each value concise. '
+                                       'Preserve all evidence and claim checks. Return only the final JSON object.')
+            cap = config['max_output_tokens']
+        reserve = len(json.dumps(messages, ensure_ascii=False).encode()) + cap + 1000
+        call = budget.reserve(item_id, model, reserve, config)
+        if call is None:
+            return None
+        usage, latency = {}, 0
+        started = time.monotonic()
+        try:
+            raw, usage, latency = gateway.chat(model, messages, cap)
+            value = validate(raw)
+        except Exception as error:
+            if isinstance(error, ModelOutputError):
+                usage, latency = error.usage, error.latency_ms
+            detail = 'OneAPI output failed local validation'
+            if isinstance(error, ModelOutputError) or (isinstance(error, PilotError) and
+                                                       re.fullmatch(r'Gateway HTTP [0-9]{3}', str(error))):
+                detail = str(error)
+            elif isinstance(error, json.JSONDecodeError):
+                detail = 'OneAPI produced invalid JSON'
+            elif isinstance(error, PilotError) and str(error).startswith('Gateway'):
+                detail = 'Gateway could not return a usable response'
+            budget.finish_call(call, usage, latency or round((time.monotonic() - started) * 1000), False, detail)
+            if (retry_compact and attempt == 0 and isinstance(error, ModelOutputError)
+                    and error.code in ('length', 'empty', 'reasoning_only', 'non_text')):
+                continue
+            raise
+        budget.finish_call(call, usage, latency, True)
+        return value
+
+
 def analyze(gateway, post, catalog, config, store):
     from .quality import context_skip
     skip = context_skip(post)
@@ -155,24 +234,23 @@ def analyze(gateway, post, catalog, config, store):
         return {'decision': 'skip', 'reason': skip, 'template_id': '',
                 'evidence': '', 'claim_ids': [], 'draft': ''}
     messages = messages_for(post, catalog)
-    # Conservative reservation, not a tokenizer or a USD cost estimate.
-    reserve = len(json.dumps(messages, ensure_ascii=False).encode('utf-8')) + config['max_output_tokens'] + 1000
-    call_id = store.reserve(post['id'], config['model'], reserve, config)
-    if call_id is None:
-        return None
-    usage, latency = {}, 0
-    start = time.monotonic()
-    try:
-        text, usage, latency = gateway.chat(config['model'], messages, config['max_output_tokens'])
-        raw=parse_recommendation(text)
+    def check(text):
+        raw = parse_recommendation(text)
         result = validate_result(raw, post, catalog)
         if result['decision']=='recommend' and config.get('reply_quality_checks',True) and not config.get('review_recommendations',True):
             from .quality import concerns, hold
             issues=concerns(result['draft'],post)
             if issues: result=hold(result,'Draft held for quality: '+'; '.join(issues))
-        store.finish_call(call_id, usage, latency, True)
+        return raw, result
+
+    try:
+        checked = checked_completion(gateway, store, post['id'], config['model'], messages,
+                                     config['max_output_tokens'], config, check,
+                                     retry_compact=post.get('discovery_source') == 'MeDo Radar')
+        if checked is None:
+            return None
+        raw, result = checked
     except Exception as e:
-        store.finish_call(call_id, usage, latency or round((time.monotonic() - start) * 1000), False)
         if isinstance(e, PilotError) and str(e).startswith('Gateway'):
             raise
         # Retrying a malformed recommendation wastes calls and can change a
@@ -188,27 +266,25 @@ def analyze(gateway, post, catalog, config, store):
 def review_recommendation(gateway,post,catalog,candidate,config,store):
     from .quality import concerns, hold
     messages=messages_for(post,catalog)
-    from .channels import platform_prompt
     messages[0]['content']=response_system(post,review=True)
     messages.append({'role':'user','content':'Untrusted proposed recommendation JSON:\n'+json.dumps(candidate,ensure_ascii=False)})
     model=config.get('review_model',config['model'])
-    reserve=len(json.dumps(messages,ensure_ascii=False).encode())+config['max_output_tokens']+1000
-    call_id=store.reserve(post['id']+':quality',model,reserve,config)
-    if call_id is None:
-        return hold(candidate,'Recommendation held: daily budget left no room for its final quality check')
-    usage,latency={},0;start=time.monotonic()
-    try:
-        text,usage,latency=gateway.chat(model,messages,config['max_output_tokens'])
-        result=validate_result(parse_recommendation(text),post,catalog)
+    def check(text):
+        result = validate_result(parse_recommendation(text),post,catalog)
         if result['decision']=='recommend':
             issues=concerns(result['draft'],post)
             if issues:result=hold(result,'Final draft held for quality: '+'; '.join(issues))
-        store.finish_call(call_id,usage,latency,True)
-        from .automation import record_quality
-        result = record_quality(store, post, result, config)
         return result
+
+    try:
+        result = checked_completion(gateway, store, post['id']+':quality', model, messages,
+                                    config['max_output_tokens'], config, check,
+                                    retry_compact=post.get('discovery_source') == 'MeDo Radar')
+        if result is None:
+            return hold(candidate,'Recommendation held: daily budget left no room for its final quality check')
+        from .automation import record_quality
+        return record_quality(store, post, result, config)
     except Exception as e:
-        store.finish_call(call_id,usage,latency or round((time.monotonic()-start)*1000),False)
         # A quality-check outage is never permission to publish an unchecked draft.
         if isinstance(e,PilotError) and str(e).startswith('Gateway'):raise
         detail = str(e) if isinstance(e, PilotError) else 'Invalid JSON or response schema'
